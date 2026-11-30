@@ -61,13 +61,22 @@ cf_wind_offshore = {
 # Cost assumptions (module scope so they are easy to tweak in one place)
 #
 # Objective: minimize total (undiscounted) lifetime cost.
-# For each technology k:
-#   CAPEX_k = Pk_capacity [MW] * capex_k [EUR/kW] * 1e3 [kW/MW]
-#   OPEX_k  = (sum_t Pk_hourly[t] [MW] * 1 h)   -- daily MWh
-#            * 365                               -- repeat day across the year
-#            * opex_k [EUR/kWh]
-#            * 1e3    [kWh/MWh]
-#   lifetime_k = CAPEX_k + OPEX_k * LIFETIME_YEARS
+#
+# We have two different OPEX styles:
+#   - Gas has VARIABLE OPEX (fuel + variable O&M), proportional to kWh produced:
+#       OPEX_gas_annual = sum_t Pgas_hourly[t] [MW] * 1 h    # daily MWh
+#                        * 365                                # -> annual MWh
+#                        * OPEX_gas_per_kWh [EUR/kWh]
+#                        * 1e3 [kWh/MWh]
+#   - Renewables have FIXED O&M, proportional to installed kW (no fuel cost):
+#       OPEX_k_annual   = Pk_capacity [MW]
+#                        * OPEX_k_per_kW_per_yr [EUR/kW/yr]
+#                        * 1e3 [kW/MW]
+#
+# CAPEX formula:
+#       CAPEX_k         = Pk_capacity [MW] * CAPEX_k_per_kW [EUR/kW] * 1e3 [kW/MW]
+# Lifetime objective:
+#       lifetime_k      = CAPEX_k + OPEX_k_annual * LIFETIME_YEARS
 #
 # Notes / simplifications:
 #   - One representative day repeated 365x (no seasonality, no weekdays).
@@ -77,17 +86,21 @@ cf_wind_offshore = {
 # -----------------------------------------------------------------------------
 LIFETIME_YEARS = 50
 
-CAPEX_gas_per_kW            = 823     # EUR/kW   (value from the example)
-OPEX_gas_per_kWh            = 0.15    # EUR/kWh  (value from the example)
+# Gas (variable OPEX = fuel + var O&M)
+CAPEX_gas_per_kW                = 823     # EUR/kW         (value from the example)
+OPEX_gas_per_kWh                = 0.15    # EUR/kWh        (value from the example)
 
-CAPEX_pv_per_kW             = 700     # EUR/kW   TODO verify
-OPEX_pv_per_kWh             = 0.01    # EUR/kWh  TODO verify (proxy for O&M)
+# PV (fixed O&M)
+CAPEX_pv_per_kW                 = 650     # EUR/kWp
+OPEX_pv_per_kW_per_yr           = 10      # EUR/kWp/yr
 
-CAPEX_wind_onshore_per_kW   = 1300    # EUR/kW   TODO verify
-OPEX_wind_onshore_per_kWh   = 0.015   # EUR/kWh  TODO verify (proxy for O&M)
+# Onshore wind (fixed O&M)
+CAPEX_wind_onshore_per_kW       = 1400    # EUR/kWp
+OPEX_wind_onshore_per_kW_per_yr = 41.5    # EUR/kWp/yr
 
-CAPEX_wind_offshore_per_kW  = 2800    # EUR/kW   TODO verify
-OPEX_wind_offshore_per_kWh  = 0.025   # EUR/kWh  TODO verify (proxy for O&M)
+# Offshore wind (fixed O&M)
+CAPEX_wind_offshore_per_kW      = 4000    # EUR/kWp
+OPEX_wind_offshore_per_kW_per_yr= 100     # EUR/kWp/yr
 
 
 # -----------------------------------------------------------------------------
@@ -177,10 +190,12 @@ def build_and_solve(
         CAPEX_wind_onshore  = m.Pwind_onshore_capacity  * CAPEX_wind_onshore_per_kW  * 10**3
         CAPEX_wind_offshore = m.Pwind_offshore_capacity * CAPEX_wind_offshore_per_kW * 10**3
 
-        OPEX_gas           = sum(m.Pgas_hourly[t]           for t in l_t) * 365 * OPEX_gas_per_kWh           * 10**3
-        OPEX_pv            = sum(m.Ppv_hourly[t]            for t in l_t) * 365 * OPEX_pv_per_kWh            * 10**3
-        OPEX_wind_onshore  = sum(m.Pwind_onshore_hourly[t]  for t in l_t) * 365 * OPEX_wind_onshore_per_kWh  * 10**3
-        OPEX_wind_offshore = sum(m.Pwind_offshore_hourly[t] for t in l_t) * 365 * OPEX_wind_offshore_per_kWh * 10**3
+        # Gas: variable OPEX (fuel + var O&M), proportional to MWh produced.
+        OPEX_gas           = sum(m.Pgas_hourly[t] for t in l_t) * 365 * OPEX_gas_per_kWh * 10**3
+        # Renewables: fixed O&M, proportional to installed capacity (EUR/kW/yr).
+        OPEX_pv            = m.Ppv_capacity            * OPEX_pv_per_kW_per_yr            * 10**3
+        OPEX_wind_onshore  = m.Pwind_onshore_capacity  * OPEX_wind_onshore_per_kW_per_yr  * 10**3
+        OPEX_wind_offshore = m.Pwind_offshore_capacity * OPEX_wind_offshore_per_kW_per_yr * 10**3
 
         CAPEX_total = CAPEX_gas + CAPEX_pv + CAPEX_wind_onshore + CAPEX_wind_offshore
         OPEX_annual = OPEX_gas  + OPEX_pv  + OPEX_wind_onshore  + OPEX_wind_offshore
