@@ -5,18 +5,17 @@ import pandas  # requires to have pandas and openpyxl installed
 # -----------------------------------------------------------------------------
 # Data loading
 # -----------------------------------------------------------------------------
-# Representative day: take 24 consecutive hours starting from this hour-of-year.
-# START_HOUR = 0 -> Jan 1, 00:00 UTC (first 24 h of each dataset).
-# All four series are aligned by hour-of-year (ignoring the calendar year they
-# were actually sampled in). Row 0 of every file is hour 0 UTC of Jan 1:
-#   - demand:  2026-01-01T01:00:00+01:00 == 2026-01-01 00:00 UTC
-#   - PV:      20230101:0009             == 2023-01-01 00:00 UTC (PVGIS offsets
-#                                           the timestamp by 9 min but the hour
-#                                           index is 0)
-#   - wind:    2019-01-01 00:00          UTC
+# We simulate a generic fraction of a year using every complete hour of available data.
+# The three CSVs are aligned by hour-of-year (ignoring the calendar
+# year they were sampled in). Row 0 of every file is hour 0 UTC of Jan 1:
+#   - demand:  2026-01-01T01:00:00+01:00 == 2026-01-01 00:00 UTC   (7847 h)
+#   - PV:      20230101:0009             == 2023-01-01 00:00 UTC   (8760 h)
+#   - wind:    2019-01-01 00:00 UTC                               (8760 h)
+# TODO: The demand file is the limiting series: it ends on 2026-11-23 22:00 UTC,
+# so N_HOURS is 7847 (~327 days, ~10.75 months).  Gas OPEX is scaled up by
+# ANNUAL_SCALE = 8760 / N_HOURS to extrapolate to a full year for reporting.
 START_HOUR = 0
-N_HOURS = 24
-l_t = list(range(N_HOURS))
+HOURS_PER_YEAR = 8760
 
 # --- Electric demand (MW) ----------------------------------------------------
 # File:  export_DemandaEnCanarias_2026-11-25_17_48.csv
@@ -25,17 +24,15 @@ l_t = list(range(N_HOURS))
 demand_df = pandas.read_csv(
     "export_DemandaEnCanarias_2026-11-25_17_48.csv", sep=";"
 )
-Pload = {t: float(demand_df["value"].iloc[START_HOUR + t]) for t in l_t}
 
 # --- PV capacity factor (0-1 per 1 kWp installed) ----------------------------
 # File:  PV_data_Timeseries_28.450_-13.896_SA3_1kWp_crystSi_14_26deg_1deg_2023_2023.csv
-# Format: 10 metadata lines, then CSV header 'time,P,G(i),H_sun,T2m,WS10m,Int'.
+# Format: 10 metadata lines, CSV header 'time,P,G(i),H_sun,T2m,WS10m,Int'.
 # Column 'P' is AC output in W for a 1 kWp system -> divide by 1000 for CF.
 pv_df = pandas.read_csv(
     "PV_data_Timeseries_28.450_-13.896_SA3_1kWp_crystSi_14_26deg_1deg_2023_2023.csv",
-    skiprows=10,
+    skiprows=10, skipfooter=10, engine="python",
 )
-cf_pv = {t: float(pv_df["P"].iloc[START_HOUR + t]) / 1000.0 for t in l_t}
 
 # --- Onshore wind capacity factor (0-1 per 1 kW installed) -------------------
 # File:  wind_onshore_data_ninja_wind_28.0821_-14.3934_corrected.csv
@@ -44,18 +41,58 @@ cf_pv = {t: float(pv_df["P"].iloc[START_HOUR + t]) / 1000.0 for t in l_t}
 wind_onshore_df = pandas.read_csv(
     "wind_onshore_data_ninja_wind_28.0821_-14.3934_corrected.csv", skiprows=3
 )
-cf_wind_onshore = {
-    t: float(wind_onshore_df["electricity"].iloc[START_HOUR + t]) for t in l_t
-}
 
 # --- Offshore wind capacity factor (0-1 per 1 kW installed) ------------------
 # Same format as the onshore file, different location.
 wind_offshore_df = pandas.read_csv(
     "wind_offshore_data_ninja_wind_28.4437_-13.7764_corrected.csv", skiprows=3
 )
-cf_wind_offshore = {
-    t: float(wind_offshore_df["electricity"].iloc[START_HOUR + t]) for t in l_t
-}
+
+# --- Validate that each file is contiguous hourly data starting at Jan 1 -----
+# We rely on "row N == hour N UTC of the file's calendar year" to align the
+# four series by row index. The contract that makes that true is:
+#   (1) the first timestamp is Jan 1, 00:00 UTC of some year, and
+#   (2) every subsequent timestamp is exactly +1 h from the previous one
+#       (no DST jumps, no missing hours, no duplicates).
+# We should verify that each input datafile meets these criteria before
+# running the optimization.
+def _validate_hourly_jan1(name: str, timestamps):
+    ts = pandas.to_datetime(timestamps, utc=True)
+    assert ts.iloc[0].month == 1 and ts.iloc[0].day == 1 and ts.iloc[0].hour == 0, (
+        f"{name}: first timestamp {ts.iloc[0]} is not Jan 1 00:00 UTC"
+    )
+    diffs = ts.diff().dropna()
+    bad = diffs[diffs != pandas.Timedelta(hours=1)]
+    assert len(bad) == 0, (
+        f"{name}: {len(bad)} non-1h gaps/duplicates; first at row {bad.index[0]} "
+        f"(prev={ts.iloc[bad.index[0]-1]}, curr={ts.iloc[bad.index[0]]})"
+    )
+
+_validate_hourly_jan1("demand", demand_df["datetime"])
+# PVGIS timestamps are 'YYYYMMDD:HHMM' where MM is a fixed sub-hour offset
+# (always 09 for SARAH3). Keep only 'YYYYMMDD:HH' for alignment checking.
+_validate_hourly_jan1("PV",
+    pandas.to_datetime(pv_df["time"].str[:11], format="%Y%m%d:%H", utc=True))
+_validate_hourly_jan1("wind onshore",  wind_onshore_df["time"])
+_validate_hourly_jan1("wind offshore", wind_offshore_df["time"])
+
+# Simulation length = min of what each series provides (minus any START_HOUR offset).
+N_HOURS = min(
+    len(demand_df),
+    len(pv_df),
+    len(wind_onshore_df),
+    len(wind_offshore_df),
+) - START_HOUR
+ANNUAL_SCALE = HOURS_PER_YEAR / N_HOURS   # scale the length to one year
+l_t = list(range(N_HOURS)) # run for more than 24 hours for more representative results
+
+Pload           = {t: float(demand_df["value"].iloc[START_HOUR + t])        for t in l_t}
+cf_pv           = {t: float(pv_df["P"].iloc[START_HOUR + t]) / 1000.0       for t in l_t}
+cf_wind_onshore = {t: float(wind_onshore_df["electricity"].iloc[START_HOUR + t])  for t in l_t}
+cf_wind_offshore= {t: float(wind_offshore_df["electricity"].iloc[START_HOUR + t]) for t in l_t}
+
+print(f"Simulating {N_HOURS} hours (~{N_HOURS/24:.0f} days); "
+      f"gas OPEX scaled by ANNUAL_SCALE = {ANNUAL_SCALE:.4f} to extrapolate to {HOURS_PER_YEAR} h/yr.")
 
 # -----------------------------------------------------------------------------
 # Cost assumptions (module scope so they are easy to tweak in one place)
@@ -64,8 +101,8 @@ cf_wind_offshore = {
 #
 # We have two different OPEX styles:
 #   - Gas has VARIABLE OPEX (fuel + variable O&M), proportional to kWh produced:
-#       OPEX_gas_annual = sum_t Pgas_hourly[t] [MW] * 1 h    # daily MWh
-#                        * 365                                # -> annual MWh
+#       OPEX_gas_annual = sum_t Pgas_hourly[t] [MW] * 1 h    # MWh over N_HOURS
+#                        * ANNUAL_SCALE                       # -> annual MWh
 #                        * OPEX_gas_per_kWh [EUR/kWh]
 #                        * 1e3 [kWh/MWh]
 #   - Renewables have FIXED O&M, proportional to installed kW (no fuel cost):
@@ -79,7 +116,8 @@ cf_wind_offshore = {
 #       lifetime_k      = CAPEX_k + OPEX_k_annual * LIFETIME_YEARS
 #
 # Notes / simplifications:
-#   - One representative day repeated 365x (no seasonality, no weekdays).
+#   - Horizon is N_HOURS (<= one year); gas OPEX extrapolated to a full year
+#     via ANNUAL_SCALE so lifetime economics are comparable across horizons.
 #   - No discounting: LIFETIME_YEARS of OPEX valued at face value.
 #   - LIFETIME_YEARS makes OPEX comparable to CAPEX; without it the optimiser
 #     would under-weight operating cost.
@@ -115,9 +153,7 @@ def build_and_solve(
     ----------
     min_renewable_share : float or None
         If set, enforces  sum_t (PV + onshore + offshore) >=
-        min_renewable_share * sum_t Pload[t]  on the representative day
-        (equivalent to the same share on the whole year since each day is
-        repeated 365x).
+        min_renewable_share * sum_t Pload[t]  over the simulated horizon.
 
     Returns
     -------
@@ -191,7 +227,7 @@ def build_and_solve(
         CAPEX_wind_offshore = m.Pwind_offshore_capacity * CAPEX_wind_offshore_per_kW * 10**3
 
         # Gas: variable OPEX (fuel + var O&M), proportional to MWh produced.
-        OPEX_gas           = sum(m.Pgas_hourly[t] for t in l_t) * 365 * OPEX_gas_per_kWh * 10**3
+        OPEX_gas           = sum(m.Pgas_hourly[t] for t in l_t) * ANNUAL_SCALE * OPEX_gas_per_kWh * 10**3
         # Renewables: fixed O&M, proportional to installed capacity (EUR/kW/yr).
         OPEX_pv            = m.Ppv_capacity            * OPEX_pv_per_kW_per_yr            * 10**3
         OPEX_wind_onshore  = m.Pwind_onshore_capacity  * OPEX_wind_onshore_per_kW_per_yr  * 10**3
@@ -236,13 +272,12 @@ TECH_COLORS = {"pv": "#f4c430", "won": "#4fa3d1", "woff": "#2e6db4", "gas": "#88
 
 
 def plot_results(results: dict, save_path: str | None = None, show: bool = False):
-    """Make a 2-panel figure for one solved scenario.
+    """Make a figure for the solved scenario.
 
-    Left panel : stacked dispatch (MW) across the 24-hour representative day,
-                 with the demand profile overlaid as a dashed black line.
-    Right panel: pie chart of each technology's share of the day's energy
-                 production (MWh), which equals its share of the year's
-                 energy under our 'one representative day repeated' model.
+    Short duration (<= 72 h): 2 panels, hourly dispatch + pie.
+    Long duration  (>  72 h): 3 panels in a 2-row layout --
+        row 1: hourly dispatch averaged across all days + pie,
+        row 2: hourly dispatch over the full duration
     """
     import matplotlib.pyplot as plt
 
@@ -252,35 +287,108 @@ def plot_results(results: dict, save_path: str | None = None, show: bool = False
         return [max(0.0, (seq_dict[t] or 0.0)) for t in l_t]
 
     series_by_tech = {k: clean(hourly[k]) for k in TECH_ORDER}
-    demand         = [Pload[t] for t in l_t]
+    demand_hourly  = [Pload[t] for t in l_t]
+    totals = {k: sum(series_by_tech[k]) for k in TECH_ORDER}  # MWh over duration
 
-    fig, (ax_dispatch, ax_pie) = plt.subplots(1, 2, figsize=(14, 5))
+    aggregate_daily = N_HOURS > 72
 
-    # --- Left: stacked dispatch vs demand ---
-    ax_dispatch.stackplot(
-        l_t,
-        [series_by_tech[k] for k in TECH_ORDER],
-        labels=[TECH_LABELS[k] for k in TECH_ORDER],
-        colors=[TECH_COLORS[k] for k in TECH_ORDER],
-        alpha=0.85,
-    )
-    ax_dispatch.plot(l_t, demand, "k--", linewidth=2, label="Demand")
-    ax_dispatch.set_xlabel("Hour of representative day (UTC)")
-    ax_dispatch.set_ylabel("Power (MW)")
-    ax_dispatch.set_title("Hourly dispatch vs demand")
-    ax_dispatch.set_xticks(range(0, N_HOURS, 3))
-    ax_dispatch.set_xlim(0, N_HOURS - 1)
-    ax_dispatch.set_ylim(bottom=0)
-    ax_dispatch.legend(loc="upper left", fontsize=9)
-    ax_dispatch.grid(True, alpha=0.3)
+    # --- Figure layout --------------------------------------------------------
+    if aggregate_daily:
+        fig, axes = plt.subplot_mosaic(
+            [["avg",   "avg",   "pie"],
+             ["daily", "daily", "daily"]],
+            figsize=(14, 9),
+        )
+    else:
+        fig, axes = plt.subplot_mosaic(
+            [["hourly", "pie"]],
+            figsize=(14, 5),
+            width_ratios=[2, 1],
+        )
 
-    # --- Right: production-share pie ---
-    totals = {k: sum(series_by_tech[k]) for k in TECH_ORDER}  # MWh over the day
+    # --- Hourly-style stacked panel helper (used both for the short-duration
+    # --- case and for the "average day" panel on the long-duration layout). --
+    def plot_hourly_stack(ax, xs, series, demand, xlabel, ylabel, title):
+        ax.stackplot(
+            xs,
+            [series[k] for k in TECH_ORDER],
+            labels=[TECH_LABELS[k] for k in TECH_ORDER],
+            colors=[TECH_COLORS[k] for k in TECH_ORDER],
+            alpha=0.85,
+        )
+        ax.plot(xs, demand, "k--", linewidth=2, label="Demand")
+        ax.set_xlabel(xlabel)
+        ax.set_ylabel(ylabel)
+        ax.set_title(title)
+        ax.set_xticks(range(0, len(xs), max(1, len(xs) // 8)))
+        ax.set_xlim(xs[0], xs[-1])
+        ax.set_ylim(bottom=0)
+        ax.legend(loc="upper left", fontsize=9)
+        ax.grid(True, alpha=0.3)
+
+    if aggregate_daily:
+        n_full_days = N_HOURS // 24
+
+        def to_daily_sum(hourly_vals):
+            # Sum MW samples per 24-hour chunk -> MWh/day.
+            return [sum(hourly_vals[d*24:(d+1)*24]) for d in range(n_full_days)]
+
+        def avg_day(hourly_vals):
+            # For each hour-of-day h, mean MW across every full day.
+            return [
+                sum(hourly_vals[d*24 + h] for d in range(n_full_days)) / n_full_days
+                for h in range(24)
+            ]
+
+        # Row 1 left: daily-aggregated dispatch over the full duration.
+        tech_daily   = {k: to_daily_sum(series_by_tech[k]) for k in TECH_ORDER}
+        demand_daily = to_daily_sum(demand_hourly)
+        ax_d = axes["daily"]
+        ax_d.stackplot(
+            range(n_full_days),
+            [tech_daily[k] for k in TECH_ORDER],
+            labels=[TECH_LABELS[k] for k in TECH_ORDER],
+            colors=[TECH_COLORS[k] for k in TECH_ORDER],
+            alpha=0.85,
+        )
+        ax_d.plot(range(n_full_days), demand_daily, "k--", linewidth=1.2, label="Demand")
+        ax_d.set_xlabel("Day of simulation (day 0 = Jan 1)")
+        ax_d.set_ylabel("Energy (MWh / day)")
+        ax_d.set_title(f"Daily dispatch vs demand ({n_full_days} days)")
+        ax_d.set_xlim(0, n_full_days - 1)
+        ax_d.set_ylim(bottom=0)
+        ax_d.legend(loc="upper left", fontsize=9)
+        ax_d.grid(True, alpha=0.3)
+
+        # Row 2 (spans width): average 24-h day across every full day.
+        tech_avg_day   = {k: avg_day(series_by_tech[k]) for k in TECH_ORDER}
+        demand_avg_day = avg_day(demand_hourly)
+        plot_hourly_stack(
+            axes["avg"],
+            list(range(24)),
+            tech_avg_day,
+            demand_avg_day,
+            xlabel="Hour of day (UTC)",
+            ylabel="Mean power across days (MW)",
+            title=f"Average day: mean hourly dispatch vs mean demand ({n_full_days} days)",
+        )
+    else:
+        plot_hourly_stack(
+            axes["hourly"],
+            l_t,
+            series_by_tech,
+            demand_hourly,
+            xlabel="Hour of simulation (UTC)",
+            ylabel="Power (MW)",
+            title=f"Hourly dispatch vs demand ({N_HOURS} h)",
+        )
+
+    # --- Pie chart: energy share over the whole duration (both layouts) ------------
     nonzero = [(TECH_LABELS[k], totals[k], TECH_COLORS[k])
                for k in TECH_ORDER if totals[k] > 1e-6]
     if nonzero:
         pie_labels, pie_sizes, pie_colors = zip(*nonzero)
-        ax_pie.pie(
+        axes["pie"].pie(
             pie_sizes,
             labels=pie_labels,
             colors=pie_colors,
@@ -288,7 +396,7 @@ def plot_results(results: dict, save_path: str | None = None, show: bool = False
             startangle=90,
             wedgeprops={"edgecolor": "white", "linewidth": 1},
         )
-    ax_pie.set_title("Energy share by technology (daily MWh)")
+    axes["pie"].set_title(f"Energy share by technology ({N_HOURS} h total)")
 
     tag = ("unconstrained" if results["min_renewable_share"] is None
            else f"renew >= {results['min_renewable_share']:.0%}")
