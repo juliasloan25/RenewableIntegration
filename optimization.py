@@ -1,3 +1,12 @@
+# -----------------------------------------------------------------------------
+# Usage
+# -----------------------------------------------------------------------------
+# Run: python optimization.py
+# This solves one scenario and writes plot.png in the current directory.
+#
+# To change the scenario, edit the call at the bottom of this file:
+#     r = build_and_solve(min_renewable_share=None, include_nuclear=True)
+#
 # Pyomo docs: https://pyomo.readthedocs.io/en/stable/
 import pyomo.environ as pyo  # requires to have pyomo installed
 import pandas  # requires to have pandas and openpyxl installed
@@ -105,7 +114,7 @@ cf_pv            = {t: float(pv_df["P"].iloc[t]) / 1000.0            for t in l_
 cf_wind_onshore  = {t: float(wind_onshore_df["electricity"].iloc[t])  for t in l_t}
 cf_wind_offshore = {t: float(wind_offshore_df["electricity"].iloc[t]) for t in l_t}
 
-print(f"Simulating {N_HOURS} hours ({N_HOURS//24} days.")
+print(f"Simulating {N_HOURS} hours ({N_HOURS//24} days).")
 
 # -----------------------------------------------------------------------------
 # Cost assumptions (module scope so they are easy to tweak in one place)
@@ -445,7 +454,7 @@ def plot_results(results: dict, save_path: str | None = None, show: bool = False
 # Run the optimization
 # -----------------------------------------------------------------------------
 if __name__ == "__main__":
-    r = build_and_solve(min_renewable_share=None, include_nuclear=True)
+    r = build_and_solve(min_renewable_share=None, include_nuclear=False)
 
     tag = ("unconstrained" if r["min_renewable_share"] is None
            else f"renew >= {r['min_renewable_share']:.0%}")
