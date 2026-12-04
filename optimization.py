@@ -8,6 +8,7 @@
 #     r = build_and_solve(min_renewable_share=None, include_nuclear=True)
 #
 # Pyomo docs: https://pyomo.readthedocs.io/en/stable/
+import math
 import pyomo.environ as pyo  # requires to have pyomo installed
 import pandas  # requires to have pandas and openpyxl installed
 
@@ -132,19 +133,22 @@ print(f"Simulating {N_HOURS} hours ({N_HOURS//24} days).")
 #                        * OPEX_k_per_kW_per_yr [EUR/kW/yr]
 #                        * 1e3 [kW/MW]
 #
-# CAPEX formula:
-#       CAPEX_k         = Pk_capacity [MW] * CAPEX_k_per_kW [EUR/kW] * 1e3 [kW/MW]
+# CAPEX formula (with replacement):
+#   Assets with a shorter lifetime than TIMELINE_YEARS get rebuilt mid-horizon.
+#   N_BUILDS_k = ceil(TIMELINE_YEARS / LIFETIME_k_yr)
+#       CAPEX_k         = Pk_capacity [MW] * CAPEX_k_per_kW [EUR/kW] * 1e3 [kW/MW] * N_BUILDS_k
 # Lifetime objective:
-#       lifetime_k      = CAPEX_k + OPEX_k_annual * LIFETIME_YEARS
+#       lifetime_k      = CAPEX_k + OPEX_k_annual * TIMELINE_YEARS
 #
 # Notes / simplifications:
 #   - Horizon is N_HOURS = 8736 h (~1 full year); sum over the horizon is
 #     treated directly as annual MWh.
-#   - No discounting: LIFETIME_YEARS of OPEX valued at face value.
-#   - LIFETIME_YEARS makes OPEX comparable to CAPEX; without it the optimiser
+#   - No discounting: TIMELINE_YEARS of OPEX valued at face value. Replacement
+#     CAPEX is paid at full nominal cost (no technology-cost decline over time).
+#   - TIMELINE_YEARS makes OPEX comparable to CAPEX; without it the optimiser
 #     would under-weight operating cost.
 # -----------------------------------------------------------------------------
-LIFETIME_YEARS = 50
+TIMELINE_YEARS = 50
 
 # Gas (variable OPEX = fuel + var O&M)
 CAPEX_gas_per_kW                = 823     # EUR/kW         (value from the example)
@@ -166,6 +170,23 @@ OPEX_wind_offshore_per_kW_per_yr= 100     # EUR/kWp/yr
 # function of installed capacity since Pnuc_hourly[t] == Pnuc_capacity for all t)
 CAPEX_nuc_per_kW                = 3600    # EUR/kW         (value from reference code)
 OPEX_nuc_per_kWh                = 0.02    # EUR/kWh        (value from reference code)
+
+# Lifetimes for each technology, in years.
+# If LIFETIME_k_yr < TIMELINE_YEARS, the plant is rebuilt as necessary
+# and the CAPEX is paid again for each rebuild.
+# With these values and TIMELINE_YEARS = 50, N_BUILDS below works out
+# to 2 for everything except nuclear.
+LIFETIME_gas_yr                 = 25
+LIFETIME_pv_yr                  = 25
+LIFETIME_wind_onshore_yr        = 25
+LIFETIME_wind_offshore_yr       = 25
+LIFETIME_nuc_yr                 = 50
+
+N_BUILDS_gas  = math.ceil(TIMELINE_YEARS / LIFETIME_gas_yr)
+N_BUILDS_pv   = math.ceil(TIMELINE_YEARS / LIFETIME_pv_yr)
+N_BUILDS_won  = math.ceil(TIMELINE_YEARS / LIFETIME_wind_onshore_yr)
+N_BUILDS_woff = math.ceil(TIMELINE_YEARS / LIFETIME_wind_offshore_yr)
+N_BUILDS_nuc  = math.ceil(TIMELINE_YEARS / LIFETIME_nuc_yr)
 
 
 # -----------------------------------------------------------------------------
@@ -270,11 +291,13 @@ def build_and_solve(
 
     # Objective
     def func_obj(m):
-        CAPEX_gas           = m.Pgas_capacity           * CAPEX_gas_per_kW           * 10**3
-        CAPEX_nuc           = m.Pnuc_capacity           * CAPEX_nuc_per_kW           * 10**3
-        CAPEX_pv            = m.Ppv_capacity            * CAPEX_pv_per_kW            * 10**3
-        CAPEX_wind_onshore  = m.Pwind_onshore_capacity  * CAPEX_wind_onshore_per_kW  * 10**3
-        CAPEX_wind_offshore = m.Pwind_offshore_capacity * CAPEX_wind_offshore_per_kW * 10**3
+        # CAPEX is multiplied by N_BUILDS_k to account for mid-horizon rebuilds
+        # when the asset lifetime is shorter than TIMELINE_YEARS.
+        CAPEX_gas           = m.Pgas_capacity           * CAPEX_gas_per_kW           * 10**3 * N_BUILDS_gas
+        CAPEX_nuc           = m.Pnuc_capacity           * CAPEX_nuc_per_kW           * 10**3 * N_BUILDS_nuc
+        CAPEX_pv            = m.Ppv_capacity            * CAPEX_pv_per_kW            * 10**3 * N_BUILDS_pv
+        CAPEX_wind_onshore  = m.Pwind_onshore_capacity  * CAPEX_wind_onshore_per_kW  * 10**3 * N_BUILDS_won
+        CAPEX_wind_offshore = m.Pwind_offshore_capacity * CAPEX_wind_offshore_per_kW * 10**3 * N_BUILDS_woff
 
         # Gas: variable OPEX (fuel + var O&M), proportional to MWh produced.
         # Sim horizon == 1 year, so sum_t Pgas_hourly[t] IS annual MWh.
@@ -289,7 +312,7 @@ def build_and_solve(
 
         CAPEX_total = CAPEX_gas + CAPEX_nuc + CAPEX_pv + CAPEX_wind_onshore + CAPEX_wind_offshore
         OPEX_annual = OPEX_gas  + OPEX_nuc  + OPEX_pv  + OPEX_wind_onshore  + OPEX_wind_offshore
-        return CAPEX_total + OPEX_annual * LIFETIME_YEARS
+        return CAPEX_total + OPEX_annual * TIMELINE_YEARS
 
     model.goal = pyo.Objective(rule=func_obj, sense=pyo.minimize)
 
@@ -454,7 +477,7 @@ def plot_results(results: dict, save_path: str | None = None, show: bool = False
 # Run the optimization
 # -----------------------------------------------------------------------------
 if __name__ == "__main__":
-    r = build_and_solve(min_renewable_share=None, include_nuclear=False)
+    r = build_and_solve(min_renewable_share=None, include_nuclear=True)
 
     tag = ("unconstrained" if r["min_renewable_share"] is None
            else f"renew >= {r['min_renewable_share']:.0%}")
