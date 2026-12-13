@@ -1,0 +1,7 @@
+Technology,Capacity (MW),Energy (MWh),Annualized CAPEX (EUR/yr),Fixed O&M (EUR/yr),Variable O&M (EUR/yr),Total annual cost (EUR/yr),LCOE (EUR/MWh)
+Nuclear,6.524e+02,5.699e+06,4.697e+07,0.000e+00,1.140e+08,1.610e+08,2.824e+01
+Gas,6.543e+02,3.453e+05,2.154e+07,0.000e+00,5.180e+07,7.334e+07,2.124e+02
+PV,5.686e+02,9.610e+05,1.478e+07,5.686e+06,0.000e+00,2.047e+07,2.130e+01
+Wind onshore,7.314e+02,1.732e+06,4.096e+07,3.035e+07,0.000e+00,7.131e+07,4.117e+01
+Wind offshore,0.000e+00,0.000e+00,0.000e+00,0.000e+00,0.000e+00,0.000e+00,nan
+SYSTEM TOTAL,2.607e+03,8.738e+06,1.243e+08,3.604e+07,1.658e+08,3.261e+08,3.732e+01

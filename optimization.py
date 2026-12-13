@@ -477,6 +477,13 @@ def plot_results(results: dict, save_path: str | None = None, show: bool = False
 # Run the optimization
 # -----------------------------------------------------------------------------
 if __name__ == "__main__":
+    # Local import to avoid a circular dependency: economic_analysis
+    # imports optimization at module scope.
+    from economic_analysis import (
+        calculate_cost_breakdown, format_cost_breakdown,
+        cost_breakdown_for_export,
+    )
+
     r = build_and_solve(min_renewable_share=None, include_nuclear=True)
 
     tag = ("unconstrained" if r["min_renewable_share"] is None
@@ -489,5 +496,24 @@ if __name__ == "__main__":
     print(f"  wind onshore  = {c['wind_onshore']:>7.1f} MW")
     print(f"  wind offshore = {c['wind_offshore']:>7.1f} MW")
     print(f"  total cost    = {r['objective_EUR']/1e9:>7.3f} B EUR (lifetime, undiscounted)")
+
+    # Per-plant cost breakdown + system LCOE.
+    breakdown_df = calculate_cost_breakdown(r)
+    print("\nCost breakdown (MEUR/yr, LCOE in EUR/MWh):")
+    print(format_cost_breakdown(breakdown_df))
+
+    system_row = breakdown_df.iloc[-1]
+    print(
+        f"\nSystem LCOE: {system_row['LCOE_EUR_MWh']:.2f} EUR/MWh "
+        f"(total annual cost "
+        f"{system_row['Total_annual_EUR'] / 1e6:,.1f} MEUR / "
+        f"demand served "
+        f"{sum(Pload.values()) / 1e6:.3f} TWh)"
+    )
+
+    cost_breakdown_for_export(breakdown_df).to_csv(
+        "cost_breakdown_base.csv", index=False
+    )
+    print("\nSaved cost_breakdown_base.csv")
 
     plot_results(r, save_path="plot.png")

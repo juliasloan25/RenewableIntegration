@@ -3,6 +3,163 @@ import pandas as pd
 import math
 
 
+def calculate_cost_breakdown(results) -> pd.DataFrame:
+    """Per-plant annual cost breakdown for a solved scenario.
+
+    Columns (EUR/yr unless noted):
+      Technology, Capacity_MW, Energy_MWh,
+      Annualized_CAPEX, Fixed_OM, Variable_OM, Total, LCOE
+
+    Notes
+    -----
+    - Annualized CAPEX = CAPEX_per_kW * capacity_kW / lifetime (undiscounted,
+      straight-line amortization). This matches the optimization's framing,
+      which also uses no discount rate.
+    - Gas OPEX is kept lumped under Variable_OM (fuel + var O&M) because the
+      model uses a single 0.15 EUR/kWh figure. Fuel is not a separate column.
+    - CO2 is not a column because the optimization did not price it.
+    """
+    capacity = results["capacity_MW"]
+    hourly = results["hourly_MW"]
+
+    # tech_key -> (display_name, capacity_dict_key, hourly_dict_key,
+    #              capex_per_kW, lifetime_yr,
+    #              fixed_om_per_kW_yr, var_om_per_kWh)
+    tech_info = {
+        "nuc": (
+            "Nuclear", "nuc", "nuc",
+            opt.CAPEX_nuc_per_kW, opt.LIFETIME_nuc_yr,
+            0.0, opt.OPEX_nuc_per_kWh,
+        ),
+        "gas": (
+            "Gas", "gas", "gas",
+            opt.CAPEX_gas_per_kW, opt.LIFETIME_gas_yr,
+            0.0, opt.OPEX_gas_per_kWh,
+        ),
+        "pv": (
+            "PV", "pv", "pv",
+            opt.CAPEX_pv_per_kW, opt.LIFETIME_pv_yr,
+            opt.OPEX_pv_per_kW_per_yr, 0.0,
+        ),
+        "won": (
+            "Wind onshore", "wind_onshore", "won",
+            opt.CAPEX_wind_onshore_per_kW, opt.LIFETIME_wind_onshore_yr,
+            opt.OPEX_wind_onshore_per_kW_per_yr, 0.0,
+        ),
+        "woff": (
+            "Wind offshore", "wind_offshore", "woff",
+            opt.CAPEX_wind_offshore_per_kW, opt.LIFETIME_wind_offshore_yr,
+            opt.OPEX_wind_offshore_per_kW_per_yr, 0.0,
+        ),
+    }
+
+    rows = []
+    for _, info in tech_info.items():
+        (name, cap_key, h_key,
+         capex_per_kW, lifetime_yr,
+         fixed_om_per_kW_yr, var_om_per_kWh) = info
+
+        cap_MW = capacity[cap_key] or 0.0
+        cap_kW = cap_MW * 1000.0
+
+        energy_MWh = sum(
+            (v or 0.0) for v in hourly[h_key].values()
+        )
+
+        annualized_capex = cap_kW * capex_per_kW / lifetime_yr  # EUR/yr
+        fixed_om         = cap_kW * fixed_om_per_kW_yr   # EUR/yr
+        variable_om      = energy_MWh * 1000.0 * var_om_per_kWh  # EUR/yr
+
+        total = annualized_capex + fixed_om + variable_om
+
+        # Per-technology LCOE: plant cost / plant generation.
+        # NaN for zero-generation plants (undefined, don't report).
+        lcoe = total / energy_MWh if energy_MWh > 0 else float("nan")
+
+        rows.append({
+            "Technology": name,
+            "Capacity_MW": cap_MW,
+            "Energy_MWh": energy_MWh,
+            "Annualized_CAPEX_EUR": annualized_capex,
+            "Fixed_OM_EUR": fixed_om,
+            "Variable_OM_EUR": variable_om,
+            "Total_annual_EUR": total,
+            "LCOE_EUR_MWh": lcoe,
+        })
+
+    df = pd.DataFrame(rows)
+
+    # System total row.
+    # System LCOE uses total demand served as the denominator.
+    # In this model the balance constraint is strict equality,
+    # so served = Pload every hour and no energy is unserved.
+    total_annual = df["Total_annual_EUR"].sum()
+    total_served_MWh = sum(opt.Pload.values())
+
+    total_row = {
+        "Technology": "SYSTEM TOTAL",
+        "Capacity_MW": df["Capacity_MW"].sum(),
+        "Energy_MWh": df["Energy_MWh"].sum(),
+        "Annualized_CAPEX_EUR": df["Annualized_CAPEX_EUR"].sum(),
+        "Fixed_OM_EUR": df["Fixed_OM_EUR"].sum(),
+        "Variable_OM_EUR": df["Variable_OM_EUR"].sum(),
+        "Total_annual_EUR": total_annual,
+        "LCOE_EUR_MWh": total_annual / total_served_MWh,
+    }
+    df = pd.concat([df, pd.DataFrame([total_row])], ignore_index=True)
+
+    return df
+
+
+# Human-readable "Quantity (unit)" labels used when exporting the breakdown
+# to CSV for the report. Keep the DataFrame's internal column names
+# programmatic so downstream code (e.g. `system_row["LCOE_EUR_MWh"]`) works.
+_COST_BREAKDOWN_EXPORT_COLUMNS = {
+    "Technology":           "Technology",
+    "Capacity_MW":          "Capacity (MW)",
+    "Energy_MWh":           "Energy (MWh)",
+    "Annualized_CAPEX_EUR": "Annualized CAPEX (EUR/yr)",
+    "Fixed_OM_EUR":         "Fixed O&M (EUR/yr)",
+    "Variable_OM_EUR":      "Variable O&M (EUR/yr)",
+    "Total_annual_EUR":     "Total annual cost (EUR/yr)",
+    "LCOE_EUR_MWh":         "LCOE (EUR/MWh)",
+}
+
+
+def cost_breakdown_for_export(df: pd.DataFrame) -> pd.DataFrame:
+    """Report-ready breakdown: 'Quantity (unit)' headers, scientific
+    notation values with 4 significant figures."""
+    out = df.copy()
+    for col in out.columns:
+        if col == "Technology":
+            continue
+        out[col] = out[col].apply(lambda x: f"{x:.3e}")
+    return out.rename(columns=_COST_BREAKDOWN_EXPORT_COLUMNS)
+
+
+def format_cost_breakdown(df: pd.DataFrame) -> str:
+    """Pretty print the breakdown in MEUR/yr for readability."""
+    show = df.copy()
+    # Convert EUR -> MEUR/yr, keep LCOE in EUR/MWh.
+    for col in [
+        "Annualized_CAPEX_EUR", "Fixed_OM_EUR", "Variable_OM_EUR",
+        "Total_annual_EUR",
+    ]:
+        show.insert(
+            len(show.columns),
+            col.replace("_EUR", "_MEUR_yr"),
+            show[col] / 1e6,
+        )
+        del show[col]
+    # Reorder: put LCOE last.
+    lcoe_col = show.pop("LCOE_EUR_MWh")
+    show["LCOE_EUR_MWh"] = lcoe_col
+    return show.to_string(
+        index=False,
+        float_format=lambda x: f"{x:,.2f}",
+    )
+
+
 def calculate_economics(results):
 
     capacity = results["capacity_MW"]
@@ -94,6 +251,7 @@ if __name__ == "__main__":
 
     summary_rows = []
     technology_rows = []
+    breakdown_rows = []
 
     for include_nuclear in [True, False]:
 
@@ -145,13 +303,36 @@ if __name__ == "__main__":
             print(f"LCOE: {eco['lcoe']:.2f} EUR/MWh")
             print("Cost validation: PASSED")
 
+            # Per-plant cost breakdown (annualized CAPEX + O&M + fuel + CO2)
+            # and LCOE (per tech + system row).
+            breakdown_df = calculate_cost_breakdown(results)
+            print("\nCost breakdown (MEUR/yr, LCOE in EUR/MWh):")
+            print(format_cost_breakdown(breakdown_df))
+
+            system_row = breakdown_df.iloc[-1]
+            print(
+                f"\nSystem LCOE: {system_row['LCOE_EUR_MWh']:.2f} EUR/MWh "
+                f"(total annual cost "
+                f"{system_row['Total_annual_EUR'] / 1e6:,.1f} MEUR / "
+                f"demand served "
+                f"{sum(opt.Pload.values()) / 1e6:.3f} TWh)"
+            )
+
+            tagged = breakdown_df.copy()
+            tagged.insert(0, "Scenario", scenario)
+            tagged.insert(1, "Target_percent", target * 100)
+            breakdown_rows.append(tagged)
+
     # Convert results to tables
     summary_df = pd.DataFrame(summary_rows)
     technology_df = pd.DataFrame(technology_rows)
 
+    breakdown_df_all = pd.concat(breakdown_rows, ignore_index=True)
+
     # Export CSV files
     summary_df.to_csv("scenario_summary.csv", index=False)
     technology_df.to_csv("technology_costs.csv", index=False)
+    breakdown_df_all.to_csv("cost_breakdown.csv", index=False)
 
     print("\n--- FINAL SUMMARY ---")
     print(summary_df.to_string(index=False))
