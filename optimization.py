@@ -481,7 +481,7 @@ if __name__ == "__main__":
     # imports optimization at module scope.
     from economic_analysis import (
         calculate_cost_breakdown, format_cost_breakdown,
-        cost_breakdown_for_export,
+        cost_breakdown_for_export, plot_cost_breakdown,
     )
 
     r = build_and_solve(min_renewable_share=None, include_nuclear=True)
@@ -515,5 +515,11 @@ if __name__ == "__main__":
         "cost_breakdown_base.csv", index=False
     )
     print("\nSaved cost_breakdown_base.csv")
+
+    plot_cost_breakdown(
+        breakdown_df,
+        save_path="cost_breakdown_base.png",
+        title="Base case: per-plant costs and LCOE",
+    )
 
     plot_results(r, save_path="plot.png")

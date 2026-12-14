@@ -137,6 +137,107 @@ def cost_breakdown_for_export(df: pd.DataFrame) -> pd.DataFrame:
     return out.rename(columns=_COST_BREAKDOWN_EXPORT_COLUMNS)
 
 
+def plot_cost_breakdown(
+    df: pd.DataFrame,
+    save_path: str | None = None,
+    show: bool = False,
+    title: str = "Per-plant costs and LCOE",
+):
+    """Two-panel figure visualizing the cost breakdown DataFrame.
+
+    Left:  stacked bar of (Annualized CAPEX, Fixed O&M, Variable O&M) per
+           plant, in MEUR/yr. Easier to compare than the raw table.
+    Right: LCOE per plant, with the system LCOE drawn as a dashed line.
+
+    The 'SYSTEM TOTAL' row is used only for the reference LCOE line.
+    Technologies with zero generation are omitted.
+    """
+    import matplotlib.pyplot as plt
+    import numpy as np
+
+    plants = df[df["Technology"] != "SYSTEM TOTAL"].copy()
+    system = df[df["Technology"] == "SYSTEM TOTAL"].iloc[0]
+    plants = plants[plants["Energy_MWh"] > 0].reset_index(drop=True)
+
+    # Cost-component colors: CAPEX distinct, O&M (fixed + variable) merged
+    # into a single color so they read as one visual "O&M" block.
+    color_capex = "#2e6db4"
+    color_om    = "#d97732"
+    # Per-technology colors for the LCOE bars, matching the dispatch palette
+    tech_colors = {
+        "Nuclear":       "#b86ebb",
+        "PV":            "#f4c430",
+        "Wind onshore":  "#4fa3d1",
+        "Wind offshore": "#2e6db4",
+        "Gas":           "#888888",
+    }
+    color_system = "#2f2f2f"  # neutral dark color for the "System" bar
+
+    n = len(plants)
+    x_plants = np.arange(n, dtype=float)
+
+    fig, axes = plt.subplots(1, 2, figsize=(12, 5))
+
+    # --- Left: stacked cost components (CAPEX + O&M), plants only ----------
+    ax = axes[0]
+    capex_M = plants["Annualized_CAPEX_EUR"].to_numpy() / 1e6
+    om_M = (
+        plants["Fixed_OM_EUR"].to_numpy()
+        + plants["Variable_OM_EUR"].to_numpy()
+    ) / 1e6
+
+    ax.bar(x_plants, capex_M, color=color_capex, label="Annualized CAPEX")
+    ax.bar(x_plants, om_M, bottom=capex_M, color=color_om,
+           label="O&M (fixed + variable, incl. fuel)")
+
+    ax.set_xticks(x_plants)
+    ax.set_xticklabels(plants["Technology"], rotation=15, ha="right")
+    ax.set_ylabel("Annual cost (MEUR / yr)")
+    ax.set_title("Cost breakdown per plant")
+    ax.legend(loc="upper right", fontsize=9)
+    ax.grid(True, alpha=0.3, axis="y")
+    ax.set_axisbelow(True)
+
+    # --- Right: LCOE per plant + System LCOE bar ------------
+    ax = axes[1]
+    bar_colors = [tech_colors.get(t, "#999") for t in plants["Technology"]]
+    lcoe_vals = plants["LCOE_EUR_MWh"].to_numpy()
+    sys_lcoe = float(system["LCOE_EUR_MWh"])
+
+    x_system = n  # immediately after the last plant bar, no gap
+    x_all = np.concatenate([x_plants, [x_system]])
+    labels_all = list(plants["Technology"]) + ["System"]
+
+    ax.bar(x_plants, lcoe_vals, color=bar_colors)
+    ax.bar(x_system, sys_lcoe, color=color_system,
+           edgecolor="black", linewidth=1.5)
+
+    for xi, v in zip(x_plants, lcoe_vals):
+        ax.annotate(f"{v:.1f}", (xi, v), ha="center", va="bottom", fontsize=9)
+    ax.annotate(
+        f"{sys_lcoe:.1f}", (x_system, sys_lcoe),
+        ha="center", va="bottom", fontsize=9, fontweight="bold",
+    )
+
+    ax.set_xticks(x_all)
+    ax.set_xticklabels(labels_all, rotation=15, ha="right")
+    ax.set_ylabel("LCOE (EUR / MWh)")
+    ax.set_title("LCOE per plant")
+    ax.grid(True, alpha=0.3, axis="y")
+    ax.set_axisbelow(True)
+    ax.set_ylim(top=max(lcoe_vals.max(), sys_lcoe) * 1.15)
+
+    fig.suptitle(title, fontsize=13)
+    fig.tight_layout()
+
+    if save_path:
+        fig.savefig(save_path, dpi=150, bbox_inches="tight")
+        print(f"Saved plot -> {save_path}")
+    if show:
+        plt.show()
+    plt.close(fig)
+
+
 def format_cost_breakdown(df: pd.DataFrame) -> str:
     """Pretty print the breakdown in MEUR/yr for readability."""
     show = df.copy()
